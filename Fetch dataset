@@ -1,0 +1,267 @@
+"""
+fetch_dataset.py
+
+Constitue un dataset équilibré de variants missense :
+  - 500 variants "délétères"     -> ClinVar, statut clinique "Pathogenic"/"Likely pathogenic"
+  - 500 variants "non délétères" -> gnomAD, variants missense fréquents (AF > seuil), population générale
+
+Sortie : data/mutation_dataset.csv avec les colonnes :
+  variant_id, gene, uniprot_id, wt_seq, mut_seq, position, wt_aa, mut_aa, label, source
+
+label = 1 -> délétère (ClinVar pathogenic)
+label = 0 -> non délétère (gnomAD, variant commun)
+
+Notes :
+  - ClinVar bulk file (variant_summary.txt.gz) est utilisé plutôt que l'API E-utilities
+    variant par variant (beaucoup plus rapide pour filtrer des milliers de lignes).
+  - gnomAD est interrogé via son API GraphQL publique.
+  - Les séquences protéiques sont récupérées via l'API REST UniProt (accession UniProt
+    obtenue par mapping gène -> UniProt via UniProt lui-même).
+  - Ce script nécessite une connexion internet pour tourner (téléchargement ClinVar,
+    requêtes gnomAD/UniProt). Prévoir plusieurs minutes pour le téléchargement du
+    fichier ClinVar (~500 Mo compressé).
+"""
+
+import csv
+import gzip
+import io
+import random
+import re
+import time
+import urllib.request
+from dataclasses import dataclass
+
+import requests
+
+CLINVAR_URL = "https://ftp.ncbi.nlm.nih.gov/pub/clinvar/tab_delimited/variant_summary.txt.gz"
+UNIPROT_API = "https://rest.uniprot.org/uniprotkb"
+GNOMAD_API = "https://gnomad.broadinstitute.org/api"
+
+N_PER_CLASS = 500
+GNOMAD_AF_THRESHOLD = 0.01  # variants avec fréquence allélique > 1% = quasi jamais délétères
+RANDOM_SEED = 42
+
+random.seed(RANDOM_SEED)
+
+# Regex pour parser une notation protéique type p.Arg123His (format ClinVar "Name")
+HGVS_P_PATTERN = re.compile(
+    r"p\.([A-Za-z]{3})(\d+)([A-Za-z]{3})"
+)
+
+AA_3TO1 = {
+    "Ala": "A", "Arg": "R", "Asn": "N", "Asp": "D", "Cys": "C",
+    "Gln": "Q", "Glu": "E", "Gly": "G", "His": "H", "Ile": "I",
+    "Leu": "L", "Lys": "K", "Met": "M", "Phe": "F", "Pro": "P",
+    "Ser": "S", "Thr": "T", "Trp": "W", "Tyr": "Y", "Val": "V",
+}
+
+
+@dataclass
+class Variant:
+    variant_id: str
+    gene: str
+    position: int
+    wt_aa: str
+    mut_aa: str
+    label: int
+    source: str
+
+
+def download_clinvar_missense_pathogenic(max_rows=2000):
+    """Télécharge et filtre le fichier ClinVar pour ne garder que des variants
+    missense pathogéniques/probablement pathogéniques chez l'humain."""
+    print("Téléchargement de ClinVar (variant_summary.txt.gz)...")
+    with urllib.request.urlopen(CLINVAR_URL, timeout=120) as response:
+        raw = response.read()
+
+    variants = []
+    with gzip.open(io.BytesIO(raw), "rt", encoding="utf-8", errors="replace") as f:
+        reader = csv.DictReader(f, delimiter="\t")
+        for row in reader:
+            if row.get("Assembly") != "GRCh38":
+                continue
+            if row.get("Type") != "single nucleotide variant":
+                continue
+            clin_sig = row.get("ClinicalSignificance", "")
+            if "Pathogenic" not in clin_sig:
+                continue
+            name = row.get("Name", "")
+            match = HGVS_P_PATTERN.search(name)
+            if not match:
+                continue
+            wt3, pos, mut3 = match.groups()
+            if wt3 not in AA_3TO1 or mut3 not in AA_3TO1:
+                continue
+
+            variants.append(
+                Variant(
+                    variant_id=row.get("VariationID", ""),
+                    gene=row.get("GeneSymbol", ""),
+                    position=int(pos),
+                    wt_aa=AA_3TO1[wt3],
+                    mut_aa=AA_3TO1[mut3],
+                    label=1,
+                    source="ClinVar",
+                )
+            )
+            if len(variants) >= max_rows:
+                break
+
+    print(f"{len(variants)} variants pathogéniques missense récupérés depuis ClinVar.")
+    return variants
+
+
+def fetch_gnomad_common_missense(genes, af_threshold=GNOMAD_AF_THRESHOLD, per_gene=5):
+    """Interroge l'API GraphQL gnomAD pour récupérer des variants missense
+    fréquents (donc vraisemblablement non délétères) sur une liste de gènes."""
+    query = """
+    query VariantsInGene($geneSymbol: String!, $referenceGenome: ReferenceGenomeId!) {
+      gene(gene_symbol: $geneSymbol, reference_genome: $referenceGenome) {
+        variants(dataset: gnomad_r4) {
+          variant_id
+          consequence
+          hgvsp
+          genome { af }
+        }
+      }
+    }
+    """
+    results = []
+    for gene in genes:
+        try:
+            resp = requests.post(
+                GNOMAD_API,
+                json={
+                    "query": query,
+                    "variables": {"geneSymbol": gene, "referenceGenome": "GRCh38"},
+                },
+                timeout=30,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            gene_data = payload.get("data", {}).get("gene")
+            if not gene_data:
+                continue
+            candidates = []
+            for v in gene_data.get("variants", []):
+                if v.get("consequence") != "missense_variant":
+                    continue
+                af = (v.get("genome") or {}).get("af")
+                if af is None or af < af_threshold:
+                    continue
+                hgvsp = v.get("hgvsp") or ""
+                match = HGVS_P_PATTERN.search(hgvsp)
+                if not match:
+                    continue
+                wt3, pos, mut3 = match.groups()
+                if wt3 not in AA_3TO1 or mut3 not in AA_3TO1:
+                    continue
+                candidates.append(
+                    Variant(
+                        variant_id=v["variant_id"],
+                        gene=gene,
+                        position=int(pos),
+                        wt_aa=AA_3TO1[wt3],
+                        mut_aa=AA_3TO1[mut3],
+                        label=0,
+                        source="gnomAD",
+                    )
+                )
+            random.shuffle(candidates)
+            results.extend(candidates[:per_gene])
+        except requests.RequestException as e:
+            print(f"  [!] gnomAD échec pour {gene}: {e}")
+        time.sleep(0.3)  # éviter de spammer l'API publique
+    return results
+
+
+def get_uniprot_sequence(gene_symbol, organism="Homo sapiens"):
+    """Récupère la séquence protéique canonique UniProt (reviewed) pour un gène donné."""
+    params = {
+        "query": f"gene:{gene_symbol} AND organism_name:\"{organism}\" AND reviewed:true",
+        "fields": "accession,sequence",
+        "format": "json",
+        "size": 1,
+    }
+    resp = requests.get(UNIPROT_API + "/search", params=params, timeout=30)
+    resp.raise_for_status()
+    data = resp.json()
+    results = data.get("results", [])
+    if not results:
+        return None, None
+    entry = results[0]
+    accession = entry["primaryAccession"]
+    sequence = entry["sequence"]["value"]
+    return accession, sequence
+
+
+def build_mutant_sequence(wt_seq, position, wt_aa, mut_aa):
+    """Applique la mutation ponctuelle à la séquence, en vérifiant la cohérence
+    de l'acide aminé de référence (numérotation UniProt en base 1)."""
+    idx = position - 1
+    if idx < 0 or idx >= len(wt_seq):
+        return None
+    if wt_seq[idx] != wt_aa:
+        return None  # mismatch -> probablement mauvais transcrit/isoforme, on écarte
+    return wt_seq[:idx] + mut_aa + wt_seq[idx + 1:]
+
+
+def main():
+    clinvar_variants = download_clinvar_missense_pathogenic(max_rows=3000)
+    random.shuffle(clinvar_variants)
+
+    genes_pool = sorted({v.gene for v in clinvar_variants if v.gene})
+    print(f"{len(genes_pool)} gènes distincts disponibles pour gnomAD.")
+    gnomad_variants = fetch_gnomad_common_missense(genes_pool[:300], per_gene=5)
+    random.shuffle(gnomad_variants)
+
+    print(f"gnomAD: {len(gnomad_variants)} variants communs récupérés.")
+
+    sequence_cache = {}
+    final_rows = []
+
+    def resolve(variant):
+        if variant.gene not in sequence_cache:
+            sequence_cache[variant.gene] = get_uniprot_sequence(variant.gene)
+        accession, wt_seq = sequence_cache[variant.gene]
+        if not wt_seq:
+            return None
+        mut_seq = build_mutant_sequence(wt_seq, variant.position, variant.wt_aa, variant.mut_aa)
+        if not mut_seq:
+            return None
+        return {
+            "variant_id": variant.variant_id,
+            "gene": variant.gene,
+            "uniprot_id": accession,
+            "wt_seq": wt_seq,
+            "mut_seq": mut_seq,
+            "position": variant.position,
+            "wt_aa": variant.wt_aa,
+            "mut_aa": variant.mut_aa,
+            "label": variant.label,
+            "source": variant.source,
+        }
+
+    for pool, n_target in [(clinvar_variants, N_PER_CLASS), (gnomad_variants, N_PER_CLASS)]:
+        collected = 0
+        for variant in pool:
+            row = resolve(variant)
+            if row is None:
+                continue
+            final_rows.append(row)
+            collected += 1
+            if collected >= n_target:
+                break
+        print(f"{collected} variants retenus pour label={pool[0].label if pool else '?'}")
+
+    out_path = "data/mutation_dataset.csv"
+    with open(out_path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(final_rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(final_rows)
+
+    print(f"Dataset final : {len(final_rows)} lignes écrites dans {out_path}")
+
+
+if __name__ == "__main__":
+    main()
