@@ -1,0 +1,228 @@
+"""
+finetune_esm.py
+
+Fine-tuning d'ESM-1b (facebookresearch/esm) pour classifier des mutations
+ponctuelles comme délétères (1) ou non délétères (0).
+
+Approche :
+  - Chaque exemple est la séquence MUTÉE (mut_seq) du dataset.
+  - On extrait l'embedding du token correspondant à la position mutée
+    (représentation contextuelle ESM à cette position), plutôt que le
+    pooling moyen de toute la séquence : c'est la position mutée qui porte
+    le signal le plus informatif.
+  - Une petite tête de classification (MLP) est entraînée sur ces embeddings.
+  - Deux modes possibles : "linear probe" (ESM gelé, on entraîne juste la tête)
+    ou "fine-tuning complet" (on dégèle les dernières couches d'ESM).
+
+Entrée attendue : data/mutation_dataset.csv (voir fetch_dataset.py), colonnes :
+  mut_seq, position, label
+
+Dépendances : torch, fair-esm, scikit-learn, pandas
+"""
+
+import argparse
+import random
+
+import esm
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+from sklearn.metrics import accuracy_score, roc_auc_score, f1_score
+from sklearn.model_selection import train_test_split
+from torch.utils.data import DataLoader, Dataset
+
+SEED = 42
+random.seed(SEED)
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+
+MAX_SEQ_LEN = 1022  # limite ESM-1b (1024 tokens - <cls>/<eos>)
+
+
+class MutationDataset(Dataset):
+    """Dataset renvoyant (séquence tronquée, position ajustée, label)."""
+
+    def __init__(self, df):
+        self.rows = df.reset_index(drop=True)
+
+    def __len__(self):
+        return len(self.rows)
+
+    def __getitem__(self, idx):
+        row = self.rows.iloc[idx]
+        seq = row["mut_seq"]
+        position = int(row["position"]) - 1  # 0-indexed
+
+        # Tronquer autour de la position mutée si la séquence dépasse la limite ESM
+        if len(seq) > MAX_SEQ_LEN:
+            half = MAX_SEQ_LEN // 2
+            start = max(0, position - half)
+            end = min(len(seq), start + MAX_SEQ_LEN)
+            start = max(0, end - MAX_SEQ_LEN)
+            seq = seq[start:end]
+            position -= start
+
+        return seq, position, int(row["label"])
+
+
+def collate_fn(batch, alphabet_batch_converter):
+    seqs, positions, labels = zip(*batch)
+    data = [(f"seq{i}", s) for i, s in enumerate(seqs)]
+    _, _, tokens = alphabet_batch_converter(data)
+    return tokens, torch.tensor(positions, dtype=torch.long), torch.tensor(labels, dtype=torch.float32)
+
+
+class MutationClassifier(nn.Module):
+    """Tête de classification appliquée à l'embedding ESM du résidu muté."""
+
+    def __init__(self, embed_dim, hidden_dim=256, dropout=0.2):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(embed_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, 1),
+        )
+
+    def forward(self, residue_embeddings):
+        return self.net(residue_embeddings).squeeze(-1)
+
+
+def get_residue_embeddings(esm_model, tokens, positions, repr_layer, device):
+    """Passe les séquences dans ESM et extrait l'embedding au token de la
+    position mutée (+1 pour compenser le token <cls> ajouté en début de séquence)."""
+    tokens = tokens.to(device)
+    with torch.no_grad() if not esm_model.training else torch.enable_grad():
+        out = esm_model(tokens, repr_layers=[repr_layer], return_contacts=False)
+    representations = out["representations"][repr_layer]  # (batch, seq_len, embed_dim)
+
+    batch_indices = torch.arange(representations.size(0), device=device)
+    token_positions = (positions + 1).clamp(max=representations.size(1) - 1).to(device)
+    residue_embeddings = representations[batch_indices, token_positions]
+    return residue_embeddings
+
+
+def run_epoch(esm_model, classifier, loader, device, repr_layer, optimizer=None):
+    is_train = optimizer is not None
+    esm_model.train(is_train and esm_model.training)
+    classifier.train(is_train)
+
+    all_labels, all_preds, all_probs = [], [], []
+    total_loss = 0.0
+    criterion = nn.BCEWithLogitsLoss()
+
+    for tokens, positions, labels in loader:
+        labels = labels.to(device)
+        residue_embeddings = get_residue_embeddings(esm_model, tokens, positions, repr_layer, device)
+        logits = classifier(residue_embeddings)
+        loss = criterion(logits, labels)
+
+        if is_train:
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+
+        total_loss += loss.item() * len(labels)
+        probs = torch.sigmoid(logits).detach().cpu().numpy()
+        all_probs.extend(probs)
+        all_preds.extend((probs > 0.5).astype(int))
+        all_labels.extend(labels.cpu().numpy())
+
+    avg_loss = total_loss / len(all_labels)
+    acc = accuracy_score(all_labels, all_preds)
+    f1 = f1_score(all_labels, all_preds)
+    try:
+        auc = roc_auc_score(all_labels, all_probs)
+    except ValueError:
+        auc = float("nan")
+    return avg_loss, acc, f1, auc
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data", default="data/mutation_dataset.csv")
+    parser.add_argument("--epochs", type=int, default=15)
+    parser.add_argument("--batch_size", type=int, default=4)
+    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument(
+        "--mode", choices=["linear_probe", "finetune"], default="linear_probe",
+        help="linear_probe: ESM gelé, on entraîne seulement la tête. "
+             "finetune: on dégèle aussi les 2 dernières couches transformer.",
+    )
+    args = parser.parse_args()
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Device: {device}")
+
+    df = pd.read_csv(args.data)
+    print(f"Dataset chargé : {len(df)} exemples ({df['label'].sum()} délétères / {len(df) - df['label'].sum()} non délétères)")
+
+    train_df, test_df = train_test_split(df, test_size=0.2, stratify=df["label"], random_state=SEED)
+    train_df, val_df = train_test_split(train_df, test_size=0.15, stratify=train_df["label"], random_state=SEED)
+
+    print("Chargement d'ESM-1b (esm1b_t33_650M_UR50S)...")
+    esm_model, alphabet = esm.pretrained.esm1b_t33_650M_UR50S()
+    esm_model = esm_model.to(device)
+    batch_converter = alphabet.get_batch_converter()
+    repr_layer = 33  # dernière couche du modèle 650M
+
+    # Gel des poids ESM par défaut
+    for param in esm_model.parameters():
+        param.requires_grad = False
+    esm_model.eval()
+
+    if args.mode == "finetune":
+        # On dégèle uniquement les 2 dernières couches transformer pour limiter
+        # le coût mémoire/calcul, cohérent avec un fine-tuning sur un petit dataset (1000 ex.)
+        for layer in esm_model.layers[-2:]:
+            for param in layer.parameters():
+                param.requires_grad = True
+        esm_model.train()
+        print("Mode fine-tuning : les 2 dernières couches ESM sont dégelées.")
+    else:
+        print("Mode linear probe : ESM entièrement gelé.")
+
+    classifier = MutationClassifier(embed_dim=esm_model.embed_dim).to(device)
+
+    trainable_params = list(classifier.parameters())
+    if args.mode == "finetune":
+        trainable_params += [p for p in esm_model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trainable_params, lr=args.lr)
+
+    collate = lambda batch: collate_fn(batch, batch_converter)
+    train_loader = DataLoader(MutationDataset(train_df), batch_size=args.batch_size, shuffle=True, collate_fn=collate)
+    val_loader = DataLoader(MutationDataset(val_df), batch_size=args.batch_size, collate_fn=collate)
+    test_loader = DataLoader(MutationDataset(test_df), batch_size=args.batch_size, collate_fn=collate)
+
+    best_val_auc = -1
+    best_state = None
+
+    for epoch in range(1, args.epochs + 1):
+        train_loss, train_acc, train_f1, train_auc = run_epoch(
+            esm_model, classifier, train_loader, device, repr_layer, optimizer
+        )
+        val_loss, val_acc, val_f1, val_auc = run_epoch(
+            esm_model, classifier, val_loader, device, repr_layer, optimizer=None
+        )
+        print(
+            f"Epoch {epoch:02d} | train loss {train_loss:.4f} acc {train_acc:.3f} "
+            f"| val loss {val_loss:.4f} acc {val_acc:.3f} auc {val_auc:.3f}"
+        )
+        if val_auc > best_val_auc:
+            best_val_auc = val_auc
+            best_state = {k: v.cpu().clone() for k, v in classifier.state_dict().items()}
+
+    classifier.load_state_dict(best_state)
+    test_loss, test_acc, test_f1, test_auc = run_epoch(
+        esm_model, classifier, test_loader, device, repr_layer, optimizer=None
+    )
+    print(f"\nRésultats test | acc {test_acc:.3f} | f1 {test_f1:.3f} | auc {test_auc:.3f}")
+
+    torch.save(classifier.state_dict(), "model/mutation_classifier_head.pt")
+    print("Tête de classification sauvegardée dans model/mutation_classifier_head.pt")
+
+
+if __name__ == "__main__":
+    main()
+
